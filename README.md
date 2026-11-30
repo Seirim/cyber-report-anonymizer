@@ -84,3 +84,7 @@ download on the Cyber Report tools page. They match.
 59 checks: every format, with host names, IPs, MACs, users, serials and CVE
 IDs planted inside every fixture, asserting exactly what is kept and what is
 counted as removed.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
