@@ -12,12 +12,22 @@ import io
 import json
 import re
 import zipfile
+import zlib
 import xml.etree.ElementTree as ET
 from collections import Counter
 
 from .core import IngestError, register, _clean_version
 
 MAX_ROWS = 2_000_000
+
+# A spreadsheet is a zip, and fifty megabytes of it can unpack to far more on
+# a service that serves everyone (security scan 2026-12-10, register F-05).
+# A part is refused by the size it says it has, before one byte is unpacked
+# (measured: a 71 MB sheet took 56 seconds to read), and the whole workbook
+# is held to what can be read while a request is still waiting.
+MAX_MEMBER_BYTES = 32 * 1024 * 1024
+MAX_UNPACKED_BYTES = 64 * 1024 * 1024
+_XML_PIECE = 128 * 1024            # how much of a sheet is read at one time
 
 EXACT = {
     'os_version': ('os version', 'operating system version', 'os ver', 'osver', 'os build',
@@ -169,14 +179,64 @@ def _col_index(ref):
 
 
 def read_xlsx(data, max_sheets=12):
-    """(sheet name, rows of strings) for an .xlsx, with the standard library only."""
-    z = zipfile.ZipFile(io.BytesIO(data))
+    """(sheet name, rows of strings) for an .xlsx, with the standard library only.
+
+    Read as a stream, in pieces. One uninterrupted read of a sheet held the
+    processor lock for seconds at a time — in a worker thread too (measured
+    2026-12-10: 4.3 s at a time for a 31 MB sheet, while everyone else's
+    requests waited) — and kept the whole sheet in memory at once (620 MB)."""
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile:
+        raise IngestError('This file is not a readable .xlsx workbook. Export it again, or as a CSV.')
+    unpacked = [0]
+
+    def part(name):
+        """One part of the workbook, opened as a stream once the size it
+        declares says it is small enough: refused before one byte is unpacked."""
+        try:
+            size = z.getinfo(name).file_size
+        except KeyError:
+            raise IngestError('This workbook is missing a part a workbook needs (%s). '
+                              'Export it again, or as a CSV.' % name.split('/')[-1])
+        limit = min(MAX_MEMBER_BYTES, MAX_UNPACKED_BYTES - unpacked[0])
+        if size > limit:
+            raise IngestError('This spreadsheet is too large to read (%d MB in %s; the limit is %d MB). '
+                              'Export fewer rows, or a CSV.'
+                              % (size // 1024 // 1024, name.split('/')[-1], limit // 1024 // 1024))
+        unpacked[0] += size
+        return z.open(name)
+
+    def elements(name, wanted):
+        """Each finished element called `wanted` (a name in the sheet's own
+        vocabulary), as the part is read in pieces; each is handed over empty
+        once it has been used."""
+        tags = {'{%s}%s' % (_NS['m'], w) for w in wanted}
+        parser = ET.XMLPullParser(events=('end',))
+        try:
+            with part(name) as stream:
+                while True:
+                    piece = stream.read(_XML_PIECE)
+                    if not piece:
+                        break
+                    parser.feed(piece)
+                    for _, el in parser.read_events():
+                        if el.tag in tags:
+                            yield el
+                            el.clear()
+            parser.close()
+        except (zipfile.BadZipFile, RuntimeError, NotImplementedError, EOFError, zlib.error) as exc:
+            raise IngestError('This workbook could not be read (it is damaged or protected by a password). '
+                              'Export it again without a password, or as a CSV. (%s)' % type(exc).__name__)
+
     shared = []
     if 'xl/sharedStrings.xml' in z.namelist():
-        root = ET.fromstring(z.read('xl/sharedStrings.xml'))
-        shared = [''.join(t.text or '' for t in si.iter('{%s}t' % _NS['m'])) for si in root.findall('m:si', _NS)]
-    wb = ET.fromstring(z.read('xl/workbook.xml'))
-    rels = ET.fromstring(z.read('xl/_rels/workbook.xml.rels'))
+        for si in elements('xl/sharedStrings.xml', ('si',)):
+            shared.append(''.join(t.text or '' for t in si.iter('{%s}t' % _NS['m'])))
+    with part('xl/workbook.xml') as stream:
+        wb = ET.parse(stream).getroot()
+    with part('xl/_rels/workbook.xml.rels') as stream:
+        rels = ET.parse(stream).getroot()
     rid_target = {r.get('Id'): r.get('Target') or '' for r in rels}
     sheets = []
     for sh in wb.find('m:sheets', _NS):
@@ -185,9 +245,8 @@ def read_xlsx(data, max_sheets=12):
         path = target.lstrip('/') if target.startswith('/xl/') else 'xl/' + target
         if path not in z.namelist():
             continue
-        root = ET.fromstring(z.read(path))
         rows = []
-        for row in root.iter('{%s}row' % _NS['m']):
+        for row in elements(path, ('row',)):
             cells = {}
             for c in row.findall('m:c', _NS):
                 t = c.get('t')
@@ -213,7 +272,6 @@ def read_xlsx(data, max_sheets=12):
     if not sheets:
         raise IngestError('This workbook has no rows.')
     return sheets
-
 
 def _pick_sheet(sheets):
     """The first sheet whose header row exposes a product / model / OS column."""

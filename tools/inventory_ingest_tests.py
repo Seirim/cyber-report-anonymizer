@@ -39,6 +39,49 @@ blob = json.dumps([p.__dict__ for p in inv.products])
 check('nessus: nothing identifying survives (no host, ip, mac, user, CVE)', any(x in blob for x in ('4401', '10.1.22', '00:1a', 'acme', 'CVE-')), False)
 check('nessus: receipt has the hash and size', (len(inv.receipt.file_sha256), inv.receipt.file_bytes), (64, len(NESSUS)))
 
+# (24 December 2026) Tenable's OWN exports put a default namespace on <Report>; the reader matched a tag by its exact
+# name, so a real file was refused with "No hosts in this Nessus report." (the shipped sample has no namespace). The
+# same report, with and without the namespace, must read the same — and so must a file with a namespace on any root.
+NESSUS_NS = NESSUS.replace(b'<Report name="Acme scan" xmlns:cm="http://www.nessus.org/cm">',
+                          b'<Report name="Acme scan" xmlns="http://www.nessus.org/nessus" xmlns:cm="http://www.nessus.org/cm">')
+assert NESSUS_NS != NESSUS, 'the fixture changed: the namespace was not added'
+DROPPED = ('ip_addresses', 'mac_addresses', 'hostnames', 'findings', 'ports')
+def read_or_refused(data, name):
+    """A report, or its refusal — so one that will not read turns ITS OWN check red instead of ending the file."""
+    try:
+        return ingest_bytes(data, name)
+    except IngestError as exc:
+        return exc
+
+def read(data, name):
+    r = read_or_refused(data, name)
+    return r if hasattr(r, 'format') else ('refused', str(r))
+
+ns = read(NESSUS_NS, 'acme-scan.nessus')
+check('nessus with the namespace Tenable writes: read, not refused as having no host', ns.format if hasattr(ns, 'format') else ns, 'nessus')
+if not hasattr(ns, 'format'):
+    ns = inv
+check('nessus with the namespace Tenable writes: the same products as without it', P(ns), P(inv))
+check('nessus with the namespace Tenable writes: the same dropped counts — hosts, addresses, MACs, findings and ports are still dropped',
+      {k: ns.receipt.dropped[k] for k in DROPPED}, {k: inv.receipt.dropped[k] for k in DROPPED})
+check('nessus with the namespace Tenable writes: nothing identifying survives',
+      any(x in json.dumps([p.__dict__ for p in ns.products]) for x in ('4401', '10.1.22', '00:1a', 'acme', 'CVE-')), False)
+by_name = read(NESSUS_NS, 'export.xml')            # no .nessus in the name: known by what the file holds
+check('nessus with the namespace, under another name: still known as a Nessus report, the same products',
+      (by_name.format, P(by_name)) if hasattr(by_name, 'format') else by_name, ('nessus', P(inv)))
+PREFIXED = (b'<?xml version="1.0"?><n:NessusClientData_v2 xmlns:n="http://www.nessus.org/nessus"><n:Report><n:ReportHost name="h1">'
+            b'<n:HostProperties><n:tag name="operating-system">Debian GNU/Linux 11</n:tag></n:HostProperties>'
+            b'<n:ReportItem port="443"><n:cpe>cpe:/a:nginx:nginx:1.24.0</n:cpe></n:ReportItem></n:ReportHost></n:Report></n:NessusClientData_v2>')
+pre = read(PREFIXED, 'scan.nessus')
+check('nessus with every tag prefixed: read the same way, nothing of the host kept',
+      (P(pre), json.dumps(P(pre)).count('h1')) if hasattr(pre, 'format') else pre,
+      ([('Debian GNU/Linux 11', '', 1), ('Nginx', '1.24.0', 1)], 0))      # an OS name keeps its spelling; a CPE name is made readable
+try:
+    ingest_bytes(b'<?xml version="1.0"?><NessusClientData_v2><Report xmlns="http://www.nessus.org/nessus"></Report></NessusClientData_v2>', 'scan.nessus'); got_ns = 'no error'
+except IngestError as exc:
+    got_ns = str(exc)
+check('nessus with a namespace and no host: still refused in words', got_ns, 'No hosts in this Nessus report.')
+
 # ------------------------------------------------------------------ qualys
 QUALYS = b'''<?xml version="1.0" encoding="UTF-8"?><HOST_LIST_OUTPUT><RESPONSE><DATETIME>2026-11-29T00:00:00Z</DATETIME>
 <HOST_LIST><HOST><ID>123456</ID><IP>10.0.0.4</IP><TRACKING_METHOD>IP</TRACKING_METHOD><DNS>app01.corp.example</DNS><NETBIOS>APP01</NETBIOS>
@@ -81,6 +124,13 @@ check('nmap: service products, generic "Linux" not kept, an OS with a flavour ke
       [('Apache httpd', '2.4.49', 1), ('nginx', '1.18.0', 1), ('OpenSSH', '8.2p1', 1), ('Ubuntu Linux', '', 1)])
 check('nmap: ips, macs and hostnames dropped', {k: inv.receipt.dropped[k] for k in ('ip_addresses', 'mac_addresses', 'hostnames', 'ports')},
       {'ip_addresses': 2, 'mac_addresses': 1, 'hostnames': 1, 'ports': 3})
+
+NMAP_NS = NMAP.replace(b'<nmaprun scanner="nmap">', b'<nmaprun scanner="nmap" xmlns="http://www.nessus.org/nmap">')
+assert NMAP_NS != NMAP, 'the fixture changed: the namespace was not added'
+inv_ns = read(NMAP_NS, 'scan.xml')
+check('nmap with a namespace on its root (24 December): the same products and dropped counts as without it',
+      (P(inv_ns), {k: inv_ns.receipt.dropped[k] for k in ('ip_addresses', 'mac_addresses', 'hostnames', 'ports')}) if hasattr(inv_ns, 'format') else inv_ns,
+      (P(inv), {k: inv.receipt.dropped[k] for k in ('ip_addresses', 'mac_addresses', 'hostnames', 'ports')}))
 
 # --------------------------------------------------------------- cyclonedx
 CDX = {"bomFormat": "CycloneDX", "specVersion": "1.5", "serialNumber": "urn:uuid:3e671687-395b-41f5-a30f-a58921a69b79",
@@ -246,6 +296,86 @@ inv = ingest_bytes(json.dumps({"artifacts": [
 check('a real Syft document: Go module names (slashes, but a domain first) are products; file paths are not (43 real artifacts were cut to 7 by a too-wide rule)',
       [(p.name, p.version) for p in inv.products], [('github.com/spf13/cobra', '1.0.1'), ('golang.org/x/crypto', '0.0.0-20200622')])
 check('a real Syft document: "target": "./" is a string (it crashed the parser)', inv.receipt.dropped['paths'], 1)
+
+# ── a spreadsheet that unpacks beyond the cap is refused before it is read
+#    (security scan 2026-12-10, register F-05) ────────────────────────────────
+from backend.inventory_ingest import tabular as _tabular
+
+_NS_M = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
+def _xlsx_with_shared(shared):
+    """A workbook of one cell that points into a shared-strings sheet of any size."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
+        z.writestr('[Content_Types].xml', '<Types/>')
+        z.writestr('xl/workbook.xml', '<workbook xmlns="%s" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>' % _NS_M)
+        z.writestr('xl/_rels/workbook.xml.rels', '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>')
+        z.writestr('xl/sharedStrings.xml', shared)
+        z.writestr('xl/worksheets/sheet1.xml', '<worksheet xmlns="%s"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>' % _NS_M)
+    return buf.getvalue()
+
+cap = getattr(_tabular, 'MAX_MEMBER_BYTES', 64 * 1024 * 1024)
+# a sheet that declares more than the cap once unpacked (spaces: tiny zipped)
+packed = _xlsx_with_shared(b'<sst>' + b' ' * (cap + 1) + b'</sst>')
+try:
+    ingest_bytes(packed, 'devices.xlsx'); got = 'parsed'
+except IngestError as exc:
+    got = str(exc)
+check('a spreadsheet member that unpacks beyond the cap is refused before it is read, and says so',
+      ('too large' in got, 'zipped' not in got), (True, True))
+plain = _xlsx_with_shared(b'<sst><si><t>Product</t></si></sst>')
+try:
+    ingest_bytes(plain, 'devices.xlsx'); got2 = 'parsed'
+except IngestError as exc:
+    got2 = str(exc)
+check('an ordinary spreadsheet is not refused for its size', 'too large' in got2, False)
+
+# a workbook that cannot be read says so in words, on the path the service
+# takes; it is not a crash (a 500) in the service's log
+def _read_error(data):
+    try:
+        ingest_bytes(data, 'devices.xlsx'); return 'read'
+    except IngestError as exc:
+        return str(exc)
+no_rels = io.BytesIO()
+with zipfile.ZipFile(no_rels, 'w') as z:
+    z.writestr('xl/workbook.xml', '<workbook xmlns="%s" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+               '<sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>' % _NS_M)
+    z.writestr('xl/worksheets/sheet1.xml', '<worksheet xmlns="%s"><sheetData/></worksheet>' % _NS_M)
+for label, data in (('a workbook without its sheet list', no_rels.getvalue()),
+                    ('a file that is not a workbook at all', b'this is not a spreadsheet'),
+                    ('a file that ends before the workbook does', b'PK\x03\x04' + b'\0' * 40)):
+    try:
+        got = _read_error(data)
+    except Exception as exc:                       # what the customer's request would have died with
+        got = 'CRASH %s' % type(exc).__name__
+    check('F-05: %s is refused in words' % label, got.startswith('CRASH'), False)
+check('F-05: the workbook without its sheet list is told what is missing', 'missing a part' in _read_error(no_rels.getvalue()), True)
+
+# the sheet is read as a stream, in pieces (one uninterrupted read held the
+# processor lock for seconds at a time, in a worker thread too): what comes out
+# must not depend on where the pieces fall
+_real_piece = _tabular._XML_PIECE
+_many = io.BytesIO()
+_rows = ''.join('<row r="%d"><c r="A%d" t="s"><v>%d</v></c><c r="B%d" t="inlineStr"><is><t>inline %d</t></is></c>'
+                '<c r="C%d"><v>%d.5</v></c><c r="E%d" t="s"><v>%d</v></c></row>'
+                % (r + 2, r + 2, r % 3, r + 2, r, r + 2, r, r + 2, (r + 1) % 3) for r in range(60))
+with zipfile.ZipFile(_many, 'w') as z:
+    z.writestr('xl/workbook.xml', '<workbook xmlns="%s" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>' % _NS_M)
+    z.writestr('xl/_rels/workbook.xml.rels', '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>')
+    z.writestr('xl/sharedStrings.xml', '<sst xmlns="%s"><si><t>Product &amp; more</t></si><si><r><t>Second </t></r><r><t>part</t></r></si><si><t>Third</t></si></sst>' % _NS_M)
+    z.writestr('xl/worksheets/sheet1.xml', '<worksheet xmlns="%s"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c></row>%s</sheetData></worksheet>' % (_NS_M, _rows))
+_whole = _tabular.read_xlsx(_many.getvalue())
+check('F-05: a sheet is read in pieces (a stream), not in one uninterrupted read',
+      ('XMLPullParser' in __import__('inspect').getsource(_tabular.read_xlsx), len(_whole[0][1])), (True, 61))
+for piece in (7, 33, 128, 4096):
+    _tabular._XML_PIECE = piece
+    try:
+        same = _tabular.read_xlsx(_many.getvalue()) == _whole
+    finally:
+        _tabular._XML_PIECE = _real_piece
+    check('F-05: the sheet reads the same in pieces of %d bytes (elements cut anywhere)' % piece, same, True)
+check('F-05: what the streamed read returns: shared, rich and inline text, numbers, a gap in the columns',
+      (_whole[0][1][0], _whole[0][1][1]), (['Product & more', 'Second part', 'Third'], ['Product & more', 'inline 0', '0.5', '', 'Second part']))
 
 print()
 if fails:

@@ -49,23 +49,38 @@ def _add_cpe_text(agg, text):
     return n
 
 
+def _local(tag):
+    """An element's name without its namespace. Tenable's own exports put a default namespace on
+    <Report> (xmlns="http://www.nessus.org/nessus"), so to ElementTree every tag under it reads
+    "{http://www.nessus.org/nessus}ReportHost" — and an exact-name match finds no host in a real file."""
+    return tag.rsplit('}', 1)[-1] if isinstance(tag, str) else tag
+
+
 def _iter(data, tag):
     """Stream the OUTERMOST <tag> elements out of a possibly huge XML. Only
     those are yielded, fully built, and each is released once the caller
     moves on — an inner element of the same name (OpenVAS keeps its text in a
-    <result> inside the <result> record) stays intact for its parent."""
+    <result> inside the <result> record) stays intact for its parent.
+
+    A tag is known by its name without the namespace, and each element is
+    handed over with every tag in it made bare, so the parsers read a file
+    that declares a namespace exactly as one that declares none."""
     ctx = ET.iterparse(BytesIO(data), events=('start', 'end'))
     root, depth = None, 0
     for ev, el in ctx:
+        mine = _local(el.tag) == tag
         if ev == 'start':
             if root is None:
                 root = el
-            if el.tag == tag:
+            if mine:
                 depth += 1
             continue
-        if el.tag == tag:
+        if mine:
             depth -= 1
             if depth == 0:
+                for part in el.iter():
+                    if isinstance(part.tag, str) and part.tag.startswith('{'):
+                        part.tag = _local(part.tag)
                 yield el
                 el.clear()
                 if root is not None:
